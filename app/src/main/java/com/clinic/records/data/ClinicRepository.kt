@@ -131,11 +131,46 @@ class ClinicRepository(
         fun matchMedicines(all: List<Medicine>, typed: String): List<Medicine> {
             val q = typed.trim().lowercase(Locale.ROOT)
             if (q.isEmpty()) return all.filter { it.timesUsed > 0 }.sortedByDescending { it.timesUsed }.take(12)
-            return all.filter { it.name.lowercase(Locale.ROOT).contains(q) }
-                .sortedWith(
+            val exact = all.filter { it.name.lowercase(Locale.ROOT).contains(q) }
+            if (exact.isEmpty()) return soundsLike(all, q)
+            return exact.sortedWith(
                     compareByDescending<Medicine> { it.name.lowercase(Locale.ROOT).startsWith(q) }
                         .thenByDescending { it.timesUsed }.thenBy { it.name },
                 ).take(12)
+        }
+
+        /**
+         * Finds medicines whose name is spelled nearly like something in [q]. Used for typing slips and
+         * for speech, where a name may be misheard or sit inside a longer sentence. These are only
+         * suggestions: the doctor always taps the right one.
+         */
+        private fun soundsLike(all: List<Medicine>, q: String): List<Medicine> {
+            val words = q.split(Regex("[^\\p{L}]+")).filter { it.isNotEmpty() }
+            val spoken = (words + words.zipWithNext { a, b -> a + b }).filter { it.length >= 4 }
+            return all.map { m ->
+                val parts = m.name.lowercase(Locale.ROOT).split(Regex("[^\\p{L}]+")).filter { it.length >= 4 }
+                m to (parts.maxOfOrNull { p -> spoken.maxOfOrNull { likeness(it, p) } ?: 0.0 } ?: 0.0)
+            }.filter { it.second >= 0.65 }
+                .sortedWith(compareByDescending<Pair<Medicine, Double>> { it.second }.thenByDescending { it.first.timesUsed })
+                .map { it.first }.take(6)
+        }
+
+        /** 1.0 for the same word, falling with every letter that has to be changed, added or removed. */
+        private fun likeness(a: String, b: String): Double {
+            var row = IntArray(b.length + 1) { it }
+            for (i in 1..a.length) {
+                val next = IntArray(b.length + 1)
+                next[0] = i
+                for (j in 1..b.length) next[j] = minOf(row[j] + 1, next[j - 1] + 1, row[j - 1] + if (a[i - 1] == b[j - 1]) 0 else 1)
+                row = next
+            }
+            return 1.0 - row[b.length].toDouble() / maxOf(a.length, b.length)
+        }
+
+        /** Puts a strength first when its number was typed or said, as in "paracetamol 650". */
+        fun orderStrengths(strengths: List<String>, typed: String): List<String> {
+            val numbers = Regex("\\d+(\\.\\d+)?").findAll(typed).map { it.value }.toSet()
+            return strengths.sortedByDescending { s -> Regex("\\d+(\\.\\d+)?").find(s)?.value in numbers }
         }
     }
 }

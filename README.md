@@ -8,13 +8,14 @@ An Android tablet app that replaces the paper patient file for a clinic with one
 
 - Finds a patient by any part of a phone number or the start of any word in the name.
 - Records a visit with quick picks and typing: complaint, vitals, diagnosis, medicines, notes and follow-up.
+- Turns speech into text for the complaint, diagnosis and notes, and finds medicines by voice. Needs internet; typing always works.
 - Shows the whole visit for checking before anything is saved. Medicines repeated from an earlier visit must be confirmed again.
 - Keeps the earlier version whenever a saved visit is corrected.
 - Keeps an unfinished visit if the tablet locks, restarts or runs out of battery.
 - Locks with a PIN after 5 minutes without use.
 - Backs up to the doctor's own Google Drive, encrypted with a recovery key that only the doctor has.
 
-Voice entry, reception access, appointments, billing and printed prescriptions are not part of version one.
+Reception access, appointments, billing and printed prescriptions are not part of the app yet.
 
 ## Build and test
 
@@ -49,13 +50,27 @@ Google only lets registered apps use Drive. This is free. Until it is done, use 
    `keytool -list -v -keystore clinic-release.jks`
 4. On the tablet, open **Settings > Backup > Connect Google Drive**.
 
+## Set up voice (once)
+
+Voice uses Whisper large-v3-turbo on Cloudflare Workers AI. The free plan gives 10,000 units a day, which is about 214 minutes of speech, and resets at 5:30 AM India time. On the free plan nothing is charged: voice stops until the reset.
+
+1. Create a free account at [Cloudflare](https://dash.cloudflare.com/sign-up/workers-and-pages) and stay on the free plan.
+2. In the dashboard, open [Workers AI](https://dash.cloudflare.com/?to=/:account/ai/workers-ai) and select **Use REST API**.
+3. Select **Create a Workers AI API Token**, then **Create API Token**, and copy it. Copy the **Account ID** too.
+4. On the tablet, open **Settings > Voice**, paste both and tap **Save**. Tap **Speak** there to try it.
+
+The token is stored encrypted on the tablet. It is not in the code, the install file or the backups, so enter it again on a new tablet. **Never put it in this repository.** If it leaks, delete it in Cloudflare and create a new one.
+
+The app sends only the sound, the language and a short list of common words from the clinic's own lists. The recording stays in memory and is dropped once the text appears. The doctor should not say the patient's name.
+
 ## How it is put together
 
 | Folder | What is in it |
 | --- | --- |
 | `data` | Records, search and the rules for saving. The visit form is stored as JSON (`VisitContent`), so new fields need no database migration. |
-| `security` | PIN, recovery key, and keys sealed by the tablet's hardware |
+| `security` | PIN, recovery key, voice token, and keys sealed by the tablet's hardware |
 | `backup` | Encrypted backup file, restore, Google Drive and the daily schedule |
+| `voice` | Microphone recording and the speech service. To change the service, replace `CloudflareSpeech`. |
 | `ui` | Screens, written with Jetpack Compose |
 
 The database is encrypted with SQLCipher. The PIN controls who can open the app, but it is not the encryption key, so backups can run while the app is locked. Set a screen lock on the tablet as well.

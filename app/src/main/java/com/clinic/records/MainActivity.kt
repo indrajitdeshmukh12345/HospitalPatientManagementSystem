@@ -21,6 +21,6 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onUserInteraction() { super.onUserInteraction(); model.touched() }
-    override fun onStop() { model.flushDraft(); model.touched(); super.onStop() }
+    override fun onStop() { model.leftScreen(); model.touched(); super.onStop() }
     override fun onStart() { super.onStart(); model.lockIfIdle(AppViewModel.AWAY_LOCK_MS) }
 }

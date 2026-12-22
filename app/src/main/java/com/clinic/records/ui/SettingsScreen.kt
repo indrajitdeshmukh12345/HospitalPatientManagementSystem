@@ -34,7 +34,7 @@ import androidx.compose.ui.unit.dp
 import com.clinic.records.data.Medicine
 import com.clinic.records.data.QuickPick
 
-private val tabs = listOf("Backup", "Quick picks", "Medicines", "PIN and recovery key")
+private val tabs = listOf("Backup", "Quick picks", "Medicines", "Voice", "PIN and recovery key")
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -45,6 +45,7 @@ fun SettingsScreen(model: AppViewModel) = Page("Settings", model) {
         0 -> BackupTab(model)
         1 -> QuickPickTab(model)
         2 -> MedicineTab(model)
+        3 -> VoiceTab(model)
         else -> SecurityTab(model)
     }
 }

@@ -23,6 +23,11 @@ import com.clinic.records.data.VisitRules
 import com.clinic.records.data.VisitVersion
 import com.clinic.records.security.PinResult
 import com.clinic.records.security.RecoveryKey
+import com.clinic.records.voice.Audio
+import com.clinic.records.voice.SpeechException
+import com.clinic.records.voice.SpokenLanguage
+import com.clinic.records.voice.SpokenText
+import com.clinic.records.voice.VoiceAccount
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -77,6 +82,15 @@ data class PatientForm(
             )
         }
     }
+}
+
+enum class VoiceTarget { COMPLAINT, DIAGNOSIS, MEDICINE, NOTES, TEST }
+
+sealed interface VoiceState {
+    data object Idle : VoiceState
+    data class Listening(val target: VoiceTarget, val seconds: Int) : VoiceState
+    data class Writing(val target: VoiceTarget) : VoiceState
+    data class Failed(val target: VoiceTarget, val message: String, val canRetry: Boolean) : VoiceState
 }
 
 /** The visit being written. [visitId] is 0 for a new visit, or the saved visit being corrected. */
@@ -146,10 +160,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun touched() { lastTouch = SystemClock.elapsedRealtime() }
 
     /** The visit being written is already kept as a draft, so locking never loses anything. */
-    fun lock() { if (stage == Stage.OPEN) { flushDraft(); stage = Stage.LOCKED } }
+    fun lock() { if (stage == Stage.OPEN) { cancelVoice(); flushDraft(); stage = Stage.LOCKED } }
     fun lockIfIdle(limitMs: Long = IDLE_LOCK_MS) { if (SystemClock.elapsedRealtime() - lastTouch >= limitMs && busy == null) lock() }
 
-    private fun opened() { touched(); stage = Stage.OPEN }
+    private fun opened() { touched(); voiceReady = app.vault.voiceAccount != null; stage = Stage.OPEN }
 
     var pinMessage by mutableStateOf<String?>(null)
         private set
@@ -193,6 +207,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun back(): Boolean {
         if (stack.size <= 1) return false
+        cancelVoice()
         if (screen == Screen.VisitEdit) flushDraft()
         stack.removeAt(stack.lastIndex)
         return true
@@ -260,7 +275,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val medicines get() = repo.dao.medicines()
     private var draftJob: Job? = null
 
+    /** What is typed or said in the medicine search box. */
+    var medicineQuery by mutableStateOf("")
+
     fun startVisit(patientId: Long, visitId: Long = 0) = run(null) {
+        medicineQuery = ""
         val patient = checkNotNull(repo.dao.patientOnce(patientId))
         val draft = repo.dao.draft(patientId, visitId)
         val content = when {
@@ -289,6 +308,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun discardDraft() = run(null) {
+        cancelVoice()
         val f = visitForm ?: return@run
         draftJob?.cancelAndJoin()
         repo.saveDraft(f.patient.id, f.visitId, VisitContent())
@@ -317,6 +337,118 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     suspend fun versions(visitId: Long): List<VisitVersion> = repo.dao.versions(visitId)
+
+    // --- Voice -------------------------------------------------------------------------------
+
+    var voice by mutableStateOf<VoiceState>(VoiceState.Idle)
+        private set
+    var voiceReady by mutableStateOf(false)
+        private set
+    var language by mutableStateOf(SpokenLanguage.ENGLISH)
+    /** The box that last received spoken words, so the screen can ask the doctor to read them. */
+    var lastSpoken by mutableStateOf<VoiceTarget?>(null)
+        private set
+    var voiceTestText by mutableStateOf<String?>(null)
+        private set
+    private var voiceJob: Job? = null
+    private var recording: ShortArray? = null
+    @Volatile private var listening = false
+
+    fun startVoice(target: VoiceTarget) {
+        if (voice is VoiceState.Listening || voice is VoiceState.Writing) return
+        recording = null
+        listening = true
+        voice = VoiceState.Listening(target, 0)
+        voiceJob = viewModelScope.launch {
+            voiceStep(target) {
+                val sound = app.recorder.record({ listening }) { s ->
+                    viewModelScope.launch { touched(); if (listening) voice = VoiceState.Listening(target, s) }
+                }
+                listening = false
+                if (!Audio.hasSound(sound)) throw SpeechException("No speech was heard. Speak closer to the tablet.", false)
+                recording = sound
+                write(target, sound)
+            }
+        }
+    }
+
+    /** Android silences the microphone in the background, so a recording cannot go on there. */
+    fun leftScreen() { if (voice is VoiceState.Listening) cancelVoice(); flushDraft() }
+
+    /** Ends the recording and turns it into text. */
+    fun stopVoice() { listening = false }
+
+    fun retryVoice() {
+        val failed = voice as? VoiceState.Failed ?: return
+        val sound = recording ?: return
+        voiceJob = viewModelScope.launch { voiceStep(failed.target) { write(failed.target, sound) } }
+    }
+
+    /** Drops the recording. Text that arrives late can then never land in another patient's visit. */
+    fun cancelVoice() {
+        listening = false
+        voiceJob?.cancel()
+        voiceJob = null
+        recording = null
+        voice = VoiceState.Idle
+        lastSpoken = null
+    }
+
+    private suspend fun voiceStep(target: VoiceTarget, work: suspend () -> Unit) {
+        try {
+            work()
+            recording = null
+            voice = VoiceState.Idle
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            listening = false
+            voice = VoiceState.Failed(target, e.message ?: "Voice did not work.", (e as? SpeechException)?.canRetry == true && recording != null)
+        }
+    }
+
+    private suspend fun write(target: VoiceTarget, sound: ShortArray) {
+        voice = VoiceState.Writing(target)
+        // Medicine names are searched in English letters, whatever language the notes are in.
+        val spokenIn = if (target == VoiceTarget.MEDICINE) SpokenLanguage.ENGLISH else language
+        val hint = hintFor(target, spokenIn)
+        val text = withContext(Dispatchers.IO) {
+            val account = app.vault.voiceAccount ?: throw SpeechException("Voice is not set up. Open Settings, Voice.", false)
+            app.speech.toText(account, Audio.wav(sound), spokenIn, hint)
+        }
+        touched()
+        if (text.isBlank()) throw SpeechException("No words were recognised. Please say it again.", false)
+        when (target) {
+            VoiceTarget.COMPLAINT -> changeVisit { it.copy(complaint = SpokenText.append(it.complaint, text, ", ")) }
+            VoiceTarget.DIAGNOSIS -> changeVisit { it.copy(diagnosis = SpokenText.append(it.diagnosis, text, ", ")) }
+            VoiceTarget.NOTES -> changeVisit { it.copy(notes = SpokenText.append(it.notes, text, " ")) }
+            VoiceTarget.MEDICINE -> medicineQuery = text.trimEnd('.')
+            VoiceTarget.TEST -> voiceTestText = text
+        }
+        lastSpoken = target
+    }
+
+    /** Built only from the clinic's own word lists, never from a patient's record. */
+    private suspend fun hintFor(target: VoiceTarget, language: SpokenLanguage): String {
+        if (language != SpokenLanguage.ENGLISH) return ""
+        return when (target) {
+            VoiceTarget.MEDICINE -> SpokenText.hint("Prescription in an Indian clinic.", repo.dao.allMedicines().sortedByDescending { it.timesUsed }.map { it.name })
+            VoiceTarget.COMPLAINT -> SpokenText.hint("Complaint in an Indian clinic.", repo.dao.allQuickPicks().filter { it.kind == QuickPick.COMPLAINT }.map { it.text })
+            VoiceTarget.DIAGNOSIS -> SpokenText.hint("Diagnosis in an Indian clinic.", repo.dao.allQuickPicks().filter { it.kind == QuickPick.DIAGNOSIS }.map { it.text })
+            else -> "Doctor's note in an Indian clinic."
+        }
+    }
+
+    fun saveVoiceAccount(id: String, token: String): Boolean {
+        val account = VoiceAccount.parse(id, token) ?: return false
+        app.vault.voiceAccount = account
+        voiceReady = true
+        voiceTestText = null
+        message = "Voice is set up. Try it now."
+        return true
+    }
+
+    fun removeVoiceAccount() { cancelVoice(); app.vault.voiceAccount = null; voiceReady = false; voiceTestText = null }
 
     // --- Settings ----------------------------------------------------------------------------
 

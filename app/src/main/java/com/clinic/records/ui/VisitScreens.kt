@@ -37,6 +37,7 @@ import com.clinic.records.data.QuickPick
 import com.clinic.records.data.VisitContent
 import com.clinic.records.data.VisitRules
 import com.clinic.records.data.Vitals
+import com.clinic.records.voice.SpokenLanguage
 import java.time.LocalDate
 
 /** Adds a quick pick to what is already typed, or takes it out again. */
@@ -59,7 +60,8 @@ fun VisitEditScreen(model: AppViewModel) {
             SideButton("Discard") { model.discardDraft() }
             LinkButton("Keep") { discarding = false }
         } else LinkButton("Discard") { discarding = true }
-        MainButton("Check and save") { model.open(Screen.Review) }
+        // Waits for speech to finish, so nothing can change after the doctor has checked it.
+        MainButton("Check and save", enabled = !model.voiceBusy) { model.open(Screen.Review) }
     }) {
         AllergyBanner(f.patient)
         BoxWithConstraints {
@@ -78,7 +80,12 @@ fun VisitEditScreen(model: AppViewModel) {
 @Composable
 private fun Findings(model: AppViewModel, c: VisitContent) {
     val picks by remember { model.quickPicks }.collectAsState(emptyList())
-    Panel("Complaint") {
+    if (model.voiceReady) Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Quiet("Speaking in")
+        SpokenLanguage.entries.forEach { Pick(it.label, model.language == it) { model.language = it } }
+    }
+    Panel("Complaint", action = { SpeakButton(model, VoiceTarget.COMPLAINT) }) {
+        VoiceNote(model, VoiceTarget.COMPLAINT)
         Field("What the patient says", c.complaint, lines = 2) { t -> model.changeVisit { it.copy(complaint = t) } }
         Picks(picks.filter { it.kind == QuickPick.COMPLAINT }, c.complaint) { p -> model.changeVisit { it.copy(complaint = togglePick(it.complaint, p)) } }
     }
@@ -96,7 +103,8 @@ private fun Findings(model: AppViewModel, c: VisitContent) {
             Field("SpO2, %", v.spo2, Modifier.weight(1f), number = true) { t -> set { it.copy(spo2 = t) } }
         }
     }
-    Panel("Diagnosis") {
+    Panel("Diagnosis", action = { SpeakButton(model, VoiceTarget.DIAGNOSIS) }) {
+        VoiceNote(model, VoiceTarget.DIAGNOSIS)
         Field("Diagnosis", c.diagnosis) { t -> model.changeVisit { it.copy(diagnosis = t) } }
         Picks(picks.filter { it.kind == QuickPick.DIAGNOSIS }, c.diagnosis) { p -> model.changeVisit { it.copy(diagnosis = togglePick(it.diagnosis, p)) } }
     }
@@ -126,7 +134,10 @@ private fun Plan(model: AppViewModel, c: VisitContent) {
         c.medicines.forEachIndexed { i, m -> MedicineEditor(m) { change(i, it) }; HorizontalDivider() }
         MedicineSearch(model, c.medicines.isEmpty()) { picked -> model.changeVisit { it.copy(medicines = it.medicines + picked) } }
     }
-    Panel("Notes") { Field("Notes and advice", c.notes, lines = 3) { t -> model.changeVisit { it.copy(notes = t) } } }
+    Panel("Notes", action = { SpeakButton(model, VoiceTarget.NOTES) }) {
+        VoiceNote(model, VoiceTarget.NOTES)
+        Field("Notes and advice", c.notes, lines = 3) { t -> model.changeVisit { it.copy(notes = t) } }
+    }
     Panel("Follow-up") {
         val today = LocalDate.now().toEpochDay()
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -160,15 +171,19 @@ private const val DAY_MS = 86_400_000L
 @Composable
 private fun MedicineSearch(model: AppViewModel, first: Boolean, onPick: (Prescription) -> Unit) {
     val all by remember { model.medicines }.collectAsState(emptyList())
-    var typed by rememberSaveable { mutableStateOf("") }
-    Field(if (first) "Type a medicine, then tap the right one" else "Add another medicine", typed) { typed = it; model.touched() }
+    val typed = model.medicineQuery
+    VoiceNote(model, VoiceTarget.MEDICINE)
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Field(if (first) "Type a medicine, then tap the right one" else "Add another medicine", typed, Modifier.weight(1f)) { model.medicineQuery = it; model.touched() }
+        SpeakButton(model, VoiceTarget.MEDICINE)
+    }
     val found = remember(all, typed) { ClinicRepository.matchMedicines(all, typed) }
     if (typed.isNotBlank()) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        found.take(6).flatMap { m: Medicine -> m.strengthList.ifEmpty { listOf("") }.map { m.name to it } }.forEach { (name, strength) ->
-            Pick("$name $strength".trim(), false) { onPick(Prescription(name, strength)); typed = "" }
+        found.take(6).flatMap { m: Medicine -> ClinicRepository.orderStrengths(m.strengthList, typed).ifEmpty { listOf("") }.map { m.name to it } }.forEach { (name, strength) ->
+            Pick("$name $strength".trim(), false) { onPick(Prescription(name, strength)); model.medicineQuery = "" }
         }
-        if (all.none { it.name.equals(typed.trim(), true) }) {
-            Pick("Add \"${typed.trim()}\" as a new medicine", false) { onPick(Prescription(typed.trim())); typed = "" }
+        if (typed.trim().split(" ").size <= 4 && all.none { it.name.equals(typed.trim(), true) }) {
+            Pick("Add \"${typed.trim()}\" as a new medicine", false) { onPick(Prescription(typed.trim())); model.medicineQuery = "" }
         }
     }
 }

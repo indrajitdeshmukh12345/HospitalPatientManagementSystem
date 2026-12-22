@@ -5,6 +5,12 @@ import androidx.room.Room
 import com.clinic.records.data.ClinicDatabase
 import com.clinic.records.security.SecretBox
 import com.clinic.records.security.Vault
+import com.clinic.records.voice.Audio
+import com.clinic.records.voice.Recorder
+import com.clinic.records.voice.Speech
+import com.clinic.records.voice.SpokenLanguage
+import kotlinx.coroutines.delay
+import kotlin.math.sin
 import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
@@ -25,4 +31,16 @@ class FakeSecretBox : SecretBox {
 class TestApp : ClinicApp() {
     override fun createVault() = Vault(getSharedPreferences("vault", MODE_PRIVATE), FakeSecretBox())
     override fun openDatabase() = memoryDb(this)
+
+    /** What the imitation speech service answers. Throw from here to imitate a failure. */
+    var answer: (SpokenLanguage, String) -> String = { _, _ -> "" }
+    var loud = true
+    override fun createSpeech() = Speech { _, wav, language, hint -> check(wav.size > 44); answer(language, hint) }
+    override fun createRecorder() = object : Recorder {
+        override suspend fun record(keepGoing: () -> Boolean, onSecond: (Int) -> Unit): ShortArray {
+            onSecond(1)
+            while (keepGoing()) delay(20)
+            return ShortArray(Audio.RATE) { if (loud) (sin(it / 5.0) * 5000).toInt().toShort() else 0 }
+        }
+    }
 }

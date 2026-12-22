@@ -21,6 +21,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
@@ -32,6 +33,10 @@ fun ClinicUi(model: AppViewModel) = ClinicTheme {
         model.message?.let { snackbar.showSnackbar(it); model.message = null }
     }
     LaunchedEffect(Unit) { while (true) { delay(5_000); model.lockIfIdle() } }
+
+    // A dark screen would stop the recording.
+    val view = LocalView.current
+    LaunchedEffect(model.voiceBusy) { view.keepScreenOn = model.voiceBusy }
 
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Box(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {

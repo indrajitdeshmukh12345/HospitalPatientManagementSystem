@@ -2,6 +2,7 @@ package com.clinic.records.security
 
 import android.content.SharedPreferences
 import androidx.core.content.edit
+import com.clinic.records.voice.VoiceAccount
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
@@ -32,6 +33,18 @@ class Vault(
     var recoveryKey: RecoveryKey?
         get() = get("recoveryKey")?.let(::RecoveryKey)
         set(value) = put("recoveryKey", requireNotNull(value).bytes)
+
+    /** The clinic's own Cloudflare account. It stays on this tablet and is not part of a backup. */
+    var voiceAccount: VoiceAccount?
+        get() {
+            val id = get("voiceId") ?: return null
+            val token = get("voiceToken") ?: return null
+            return VoiceAccount(String(id), String(token))
+        }
+        set(value) {
+            if (value == null) prefs.edit(commit = true) { remove("voiceId"); remove("voiceToken") }
+            else { put("voiceId", value.accountId.toByteArray()); put("voiceToken", value.token.toByteArray()) }
+        }
 
     fun finishSetup() = prefs.edit(commit = true) { putBoolean("setUp", true) }
 

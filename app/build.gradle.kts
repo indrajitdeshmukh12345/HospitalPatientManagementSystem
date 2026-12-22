@@ -20,8 +20,8 @@ android {
         applicationId = "com.clinic.records"
         minSdk = 29 // The Galaxy Tab A7 (SM-T505) shipped with Android 10.
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -43,7 +43,11 @@ android {
     }
 
     buildFeatures { compose = true }
-    testOptions.unitTests.isIncludeAndroidResources = true
+    testOptions.unitTests {
+        isIncludeAndroidResources = true
+        // Android's view model factory remembers the first app object, so each test class gets its own process.
+        all { it.forkEvery = 1; it.maxParallelForks = 2 }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
