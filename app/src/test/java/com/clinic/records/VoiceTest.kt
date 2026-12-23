@@ -7,10 +7,17 @@ import com.clinic.records.data.StarterLists
 import com.clinic.records.voice.Audio
 import com.clinic.records.voice.CloudflareSpeech
 import com.clinic.records.voice.SpeechException
+import com.clinic.records.voice.SpeechStage
 import com.clinic.records.voice.SpokenLanguage
 import com.clinic.records.voice.SpokenText
 import com.clinic.records.voice.VoiceAccount
 import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -25,6 +32,9 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import kotlin.concurrent.thread
 import java.util.Base64
 
 @RunWith(RobolectricTestRunner::class)
@@ -46,7 +56,8 @@ class VoiceTest {
     private val account = VoiceAccount.parse(" 0123456789ABCDEF0123456789abcdef\n", "k".repeat(40))!!
     @After fun stop() = server.stop(0)
 
-    private fun ask() = speech.toText(account, byteArrayOf(1, 2, 3), SpokenLanguage.MARATHI, "hint")
+    private val stages = mutableListOf<SpeechStage>()
+    private fun ask() = runBlocking { speech.toText(account, byteArrayOf(1, 2, 3), SpokenLanguage.MARATHI, "hint") { stages += it } }
     private fun failure(code: Int, body: String): SpeechException { status = code; reply = body; return assertThrows(SpeechException::class.java) { ask() } }
 
     @Test fun `sends the sound the way Cloudflare expects and reads the text`() {
@@ -55,6 +66,39 @@ class VoiceTest {
         assertEquals("Bearer " + "k".repeat(40), auth)
         assertArrayEquals(byteArrayOf(1, 2, 3), Base64.getDecoder().decode(sent.getString("audio")))
         assertEquals("mr", sent.getString("language")); assertEquals("hint", sent.getString("initial_prompt")); assertTrue(sent.getBoolean("vad_filter"))
+        assertEquals(listOf(SpeechStage.Connecting, SpeechStage.Sending(0), SpeechStage.Waiting), stages)
+    }
+
+    /** Accepts connections, then reads everything or nothing, and never answers. */
+    private fun <T> withSilentServer(reads: Boolean, test: (String) -> T): T {
+        val socket = ServerSocket().apply { receiveBufferSize = 4096; bind(InetSocketAddress("127.0.0.1", 0)) }
+        val open = mutableListOf<Socket>()
+        thread(isDaemon = true) {
+            runCatching { while (true) { val s = socket.accept(); open += s; if (reads) thread(isDaemon = true) { runCatching { s.getInputStream().readBytes() } } } }
+        }
+        try { return test("http://127.0.0.1:${socket.localPort}") } finally { socket.close(); open.forEach { it.close() } }
+    }
+
+    @Test fun `a stalled upload or a missing answer ends in time and says which it was`() {
+        fun message(reads: Boolean) = withSilentServer(reads) { url ->
+            val start = System.nanoTime()
+            val e = assertThrows(SpeechException::class.java) {
+                runBlocking { CloudflareSpeech(url, limitMs = 1_500).toText(account, ByteArray(20_000_000), SpokenLanguage.ENGLISH, "") {} }
+            }
+            assertTrue((System.nanoTime() - start) / 1e9 < 8)
+            assertTrue(e.canRetry)
+            e.message!!
+        }
+        assertTrue("Sending" in message(reads = false))
+        assertTrue("did not answer" in message(reads = true))
+    }
+
+    @Test fun `cancelling stops the request at once`() = withSilentServer(reads = true) { url ->
+        runBlocking {
+            val job = launch(Dispatchers.IO) { CloudflareSpeech(url).toText(account, ByteArray(100), SpokenLanguage.ENGLISH, "") {} }
+            delay(500)
+            withTimeout(1_000) { job.cancelAndJoin() }
+        }
     }
 
     @Test fun `failures say what to do`() {

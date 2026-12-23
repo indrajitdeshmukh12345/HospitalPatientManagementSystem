@@ -27,6 +27,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.clinic.records.voice.Audio
+import com.clinic.records.voice.SpeechStage
 
 val AppViewModel.voiceBusy: Boolean get() = voice is VoiceState.Listening || voice is VoiceState.Writing
 
@@ -40,7 +41,7 @@ fun SpeakButton(model: AppViewModel, target: VoiceTarget) {
     val v = model.voice
     when {
         v is VoiceState.Listening && v.target == target -> MainButton("Stop, ${v.seconds} s") { model.stopVoice() }
-        v is VoiceState.Writing && v.target == target -> SideButton("Writing", enabled = false) {}
+        v is VoiceState.Writing && v.target == target -> SideButton("Cancel") { model.cancelVoice() }
         else -> SideButton("Speak", enabled = !model.voiceBusy) {
             when {
                 !model.voiceReady -> model.message = "Voice is not set up yet. Open Settings, Voice. Typing works as usual."
@@ -57,6 +58,13 @@ fun VoiceNote(model: AppViewModel, target: VoiceTarget) {
     val v = model.voice
     when {
         v is VoiceState.Listening && v.target == target -> Quiet("Listening. Do not say the patient's name. Stops by itself after ${Audio.MAX_SECONDS} seconds.")
+        v is VoiceState.Writing && v.target == target -> Quiet(
+            when (val stage = v.stage) {
+                SpeechStage.Connecting -> "Connecting to the voice service"
+                is SpeechStage.Sending -> "Sending the recording, ${stage.percent}%"
+                SpeechStage.Waiting -> "Waiting for the text"
+            } + if (v.seconds > 0) ", ${v.seconds} s" else "",
+        )
         v is VoiceState.Failed && v.target == target -> {
             Notice(v.message, true)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

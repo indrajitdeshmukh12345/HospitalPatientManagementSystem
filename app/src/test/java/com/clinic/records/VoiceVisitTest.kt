@@ -1,5 +1,6 @@
 package com.clinic.records
 
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.hasSetTextAction
@@ -56,6 +57,14 @@ class VoiceVisitTest : ScreenTest() {
         app.answer = { _, _ -> "Viral fever." }
         scrollTap("Try again")
         ui.waitUntilAtLeastOneExists(hasText("Viral fever") and hasSetTextAction(), 10_000)
+
+        // No answer yet: progress is visible, and Cancel gives the buttons back.
+        app.answer = { _, _ -> kotlinx.coroutines.awaitCancellation() }
+        ui.onAllNodesWithText("Speak")[0].performScrollTo().performClick(); waitFor("Stop, 1 s"); tap("Stop, 1 s")
+        waitFor("Waiting for the text")
+        picture("16-voice-waiting")
+        tap("Cancel")
+        ui.onNodeWithText("Check and save").assertIsEnabled()
 
         var hint = ""
         ui.onAllNodesWithText("Speak")[2].performScrollTo().performClick(); waitFor("Stop, 1 s")

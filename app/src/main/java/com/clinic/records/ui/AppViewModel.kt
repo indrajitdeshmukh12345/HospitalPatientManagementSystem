@@ -25,6 +25,7 @@ import com.clinic.records.security.PinResult
 import com.clinic.records.security.RecoveryKey
 import com.clinic.records.voice.Audio
 import com.clinic.records.voice.SpeechException
+import com.clinic.records.voice.SpeechStage
 import com.clinic.records.voice.SpokenLanguage
 import com.clinic.records.voice.SpokenText
 import com.clinic.records.voice.VoiceAccount
@@ -33,6 +34,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -89,7 +91,7 @@ enum class VoiceTarget { COMPLAINT, DIAGNOSIS, MEDICINE, NOTES, TEST }
 sealed interface VoiceState {
     data object Idle : VoiceState
     data class Listening(val target: VoiceTarget, val seconds: Int) : VoiceState
-    data class Writing(val target: VoiceTarget) : VoiceState
+    data class Writing(val target: VoiceTarget, val stage: SpeechStage, val seconds: Int) : VoiceState
     data class Failed(val target: VoiceTarget, val message: String, val canRetry: Boolean) : VoiceState
 }
 
@@ -408,13 +410,27 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun write(target: VoiceTarget, sound: ShortArray) {
-        voice = VoiceState.Writing(target)
+        voice = VoiceState.Writing(target, SpeechStage.Connecting, 0)
         // Medicine names are searched in English letters, whatever language the notes are in.
         val spokenIn = if (target == VoiceTarget.MEDICINE) SpokenLanguage.ENGLISH else language
         val hint = hintFor(target, spokenIn)
-        val text = withContext(Dispatchers.IO) {
-            val account = app.vault.voiceAccount ?: throw SpeechException("Voice is not set up. Open Settings, Voice.", false)
-            app.speech.toText(account, Audio.wav(sound), spokenIn, hint)
+        val stage = MutableStateFlow<SpeechStage>(SpeechStage.Connecting)
+        val text = coroutineScope {
+            val progress = launch {
+                val start = SystemClock.elapsedRealtime()
+                while (true) {
+                    voice = VoiceState.Writing(target, stage.value, ((SystemClock.elapsedRealtime() - start) / 1000).toInt())
+                    delay(250)
+                }
+            }
+            try {
+                withContext(Dispatchers.IO) {
+                    val account = app.vault.voiceAccount ?: throw SpeechException("Voice is not set up. Open Settings, Voice.", false)
+                    app.speech.toText(account, Audio.wav(sound), spokenIn, hint) { stage.value = it }
+                }
+            } finally {
+                progress.cancel()
+            }
         }
         touched()
         if (text.isBlank()) throw SpeechException("No words were recognised. Please say it again.", false)

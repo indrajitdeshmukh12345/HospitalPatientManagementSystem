@@ -8,6 +8,7 @@ import com.clinic.records.security.Vault
 import com.clinic.records.voice.Audio
 import com.clinic.records.voice.Recorder
 import com.clinic.records.voice.Speech
+import com.clinic.records.voice.SpeechStage
 import com.clinic.records.voice.SpokenLanguage
 import kotlinx.coroutines.delay
 import kotlin.math.sin
@@ -33,9 +34,9 @@ class TestApp : ClinicApp() {
     override fun openDatabase() = memoryDb(this)
 
     /** What the imitation speech service answers. Throw from here to imitate a failure. */
-    var answer: (SpokenLanguage, String) -> String = { _, _ -> "" }
+    var answer: suspend (SpokenLanguage, String) -> String = { _, _ -> "" }
     var loud = true
-    override fun createSpeech() = Speech { _, wav, language, hint -> check(wav.size > 44); answer(language, hint) }
+    override fun createSpeech() = Speech { _, wav, language, hint, onStage -> check(wav.size > 44); onStage(SpeechStage.Waiting); answer(language, hint) }
     override fun createRecorder() = object : Recorder {
         override suspend fun record(keepGoing: () -> Boolean, onSecond: (Int) -> Unit): ShortArray {
             onSecond(1)

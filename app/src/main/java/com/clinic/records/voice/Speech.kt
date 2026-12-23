@@ -1,11 +1,21 @@
 package com.clinic.records.voice
 
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody
+import okhttp3.Response
+import okio.BufferedSink
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
+import java.io.InterruptedIOException
 import java.util.Base64
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resumeWithException
 
 enum class SpokenLanguage(val code: String, val label: String) { ENGLISH("en", "English"), MARATHI("mr", "Marathi") }
 
@@ -27,46 +37,101 @@ data class VoiceAccount(val accountId: String, val token: String) {
 
 class SpeechException(message: String, val canRetry: Boolean) : IOException(message)
 
-/** Turns speech into text. Another service can take over by replacing the one class that implements this. */
-fun interface Speech {
-    /** [hint] lists words that are likely to be said. It must never contain anything about a patient. */
-    fun toText(account: VoiceAccount, wav: ByteArray, language: SpokenLanguage, hint: String): String
+/** How far a recording has got, so the doctor can see that something is happening. */
+sealed interface SpeechStage {
+    data object Connecting : SpeechStage
+    data class Sending(val percent: Int) : SpeechStage
+    data object Waiting : SpeechStage
 }
 
-/** Whisper large-v3-turbo on Cloudflare Workers AI. */
-class CloudflareSpeech(private val api: String = "https://api.cloudflare.com") : Speech {
-    override fun toText(account: VoiceAccount, wav: ByteArray, language: SpokenLanguage, hint: String): String {
-        val body = JSONObject()
+/** Turns speech into text. Another service can take over by replacing the one class that implements this. */
+fun interface Speech {
+    /**
+     * Always ends within a known time, and stops at once when the caller is cancelled.
+     * [hint] lists words that are likely to be said. It must never contain anything about a patient.
+     */
+    suspend fun toText(account: VoiceAccount, wav: ByteArray, language: SpokenLanguage, hint: String, onStage: (SpeechStage) -> Unit): String
+}
+
+/**
+ * Whisper large-v3-turbo on Cloudflare Workers AI.
+ *
+ * Uses OkHttp because Android's own HttpURLConnection has no time limit for sending, so a weak
+ * upload could leave the app waiting for good.
+ */
+class CloudflareSpeech(private val api: String = "https://api.cloudflare.com", private val limitMs: Long = 40_000) : Speech {
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .writeTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .callTimeout(limitMs, TimeUnit.MILLISECONDS)
+        .build()
+
+    override suspend fun toText(account: VoiceAccount, wav: ByteArray, language: SpokenLanguage, hint: String, onStage: (SpeechStage) -> Unit): String {
+        val json = JSONObject()
             .put("audio", Base64.getEncoder().encodeToString(wav))
             .put("task", "transcribe")
             .put("language", language.code)
             .put("vad_filter", true)
             .put("condition_on_previous_text", false)
-        if (hint.isNotBlank()) body.put("initial_prompt", hint)
-        val bytes = body.toString().toByteArray()
+        if (hint.isNotBlank()) json.put("initial_prompt", hint)
 
-        val c = URL("$api/client/v4/accounts/${account.accountId}/ai/run/@cf/openai/whisper-large-v3-turbo").openConnection() as HttpURLConnection
+        var stage: SpeechStage = SpeechStage.Connecting
+        fun now(s: SpeechStage) { if (s != stage) { stage = s; onStage(s) } }
+        onStage(stage)
+        val request = Request.Builder()
+            .url("$api/client/v4/accounts/${account.accountId}/ai/run/@cf/openai/whisper-large-v3-turbo")
+            .header("Authorization", "Bearer ${account.token}")
+            .post(Body(json.toString().toByteArray(), ::now))
+            .build()
         try {
-            c.requestMethod = "POST"
-            c.connectTimeout = 10_000
-            c.readTimeout = 45_000
-            c.doOutput = true
-            c.setRequestProperty("Authorization", "Bearer ${account.token}")
-            c.setRequestProperty("Content-Type", "application/json")
-            c.setFixedLengthStreamingMode(bytes.size)
-            c.outputStream.use { it.write(bytes) }
-            val code = c.responseCode
-            if (code !in 200..299) throw explain(code, c.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty())
-            return JSONObject(c.inputStream.bufferedReader().use { it.readText() }).getJSONObject("result").getString("text").trim()
+            val (code, text) = client.newCall(request).await()
+            if (code !in 200..299) throw explain(code, text)
+            return JSONObject(text).getJSONObject("result").getString("text").trim()
         } catch (e: SpeechException) {
             throw e
         } catch (e: JSONException) {
             throw SpeechException("The voice service sent an answer the app could not read.", true)
+        } catch (e: InterruptedIOException) {
+            throw SpeechException(
+                when (stage) {
+                    SpeechStage.Connecting -> "Could not connect to Cloudflare in time. Check the internet."
+                    is SpeechStage.Sending -> "Sending the recording took too long. The internet is slow, so try a shorter sentence."
+                    SpeechStage.Waiting -> "Cloudflare received the recording but did not answer in time."
+                },
+                true,
+            )
         } catch (e: IOException) {
             throw SpeechException("The voice service could not be reached. Check the internet.", true)
-        } finally {
-            c.disconnect()
         }
+    }
+
+    private class Body(private val bytes: ByteArray, private val onStage: (SpeechStage) -> Unit) : RequestBody() {
+        override fun contentType() = "application/json".toMediaType()
+        override fun contentLength() = bytes.size.toLong()
+        override fun writeTo(sink: BufferedSink) {
+            var at = 0
+            while (at < bytes.size) {
+                onStage(SpeechStage.Sending((at * 100L / bytes.size).toInt()))
+                val n = minOf(16 * 1024, bytes.size - at)
+                sink.write(bytes, at, n)
+                sink.flush()
+                at += n
+            }
+            onStage(SpeechStage.Waiting)
+        }
+    }
+
+    /** Reads the whole answer off the main thread, and drops the connection when cancelled. */
+    private suspend fun Call.await(): Pair<Int, String> = suspendCancellableCoroutine { waiting ->
+        waiting.invokeOnCancellation { cancel() }
+        enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) { if (waiting.isActive) waiting.resumeWithException(e) }
+            override fun onResponse(call: Call, response: Response) {
+                val answer = runCatching { response.use { it.code to it.body.string() } }
+                if (waiting.isActive) waiting.resumeWith(answer)
+            }
+        })
     }
 
     private fun explain(code: Int, body: String): SpeechException {
